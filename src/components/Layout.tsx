@@ -7,7 +7,9 @@ import { useLanguage } from "../context/LanguageContext";
 import TaxSummaryPrint from "./TaxSummaryPrint";
 
 const currentYear = new Date().getFullYear();
-const AVAILABLE_YEARS = Array.from({ length: 5 }, (_, i) => currentYear - 1 - i);
+// Includes the current (still running) year so it can be prepared in advance,
+// plus the five previous years (Arbeitnehmerveranlagung can be filed 5 years back).
+const AVAILABLE_YEARS = Array.from({ length: 6 }, (_, i) => currentYear - i);
 
 function GithubIcon({ size = 16 }: { size?: number }) {
   return (

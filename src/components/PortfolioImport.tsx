@@ -10,7 +10,10 @@ import {
 } from "lucide-react";
 import { useIntl } from "react-intl";
 import { fetchEcbRatesBatch } from "../utils/ecbRates";
-import { parseEtradeInputFile } from "../utils/parseEtradeFiles";
+import {
+  mergeImportedEvents,
+  parseEtradeInputFile,
+} from "../utils/parseEtradeFiles";
 import type { RawPortfolioEvent } from "../utils/parseEtradeFiles";
 import { runTaxEngine } from "../utils/taxEngine";
 import { formatEUR, formatUSD, genId, KEST_RATE } from "../utils/calculations";
@@ -70,6 +73,12 @@ export default function PortfolioImport({
   // Track which files were already added (by name+size) so re-dropping the same
   // file is ignored — without collapsing genuinely identical lots within a file.
   const processedSigsRef = useRef<Set<string>>(new Set());
+  // Drops are processed one batch at a time, each starting from the events
+  // the previous batch left behind. Without this, a second drop while the
+  // first is still parsing would start from stale state and overwrite it.
+  const rawRef = useRef<RawPortfolioEvent[]>([]);
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingRef = useRef(0);
 
   // Rates that already live on existing events (don't refetch those dates).
   const existingRateByDate = useMemo(() => {
@@ -84,13 +93,27 @@ export default function PortfolioImport({
     return rates.get(date) ?? existingRateByDate.get(date) ?? null;
   }
 
-  async function handleFiles(files: FileList | File[]) {
+  function handleFiles(files: FileList | File[]) {
+    // Copy now: the browser may empty a drop's or input's FileList once the
+    // event handler returns.
+    const list = Array.from(files);
+    pendingRef.current++;
     setLoading(true);
+    queueRef.current = queueRef.current
+      .then(() => processFiles(list))
+      .finally(() => {
+        if (--pendingRef.current === 0) setLoading(false);
+      });
+  }
+
+  async function processFiles(files: File[]) {
     const newWarnings: string[] = [];
-    const collected: RawPortfolioEvent[] = [];
+    // Start from everything queued so far, so copies of a daily confirmation
+    // dropped in separate batches are still collapsed.
+    let collected = rawRef.current;
     const names: string[] = [];
 
-    for (const file of Array.from(files)) {
+    for (const file of files) {
       const sig = `${file.name}|${file.size}`;
       if (processedSigsRef.current.has(sig)) {
         newWarnings.push(
@@ -102,8 +125,13 @@ export default function PortfolioImport({
       names.push(file.name);
       try {
         const res = await parseEtradeInputFile(file);
-        collected.push(...res.events);
+        const { events, skipped } = mergeImportedEvents(collected, res.events);
+        collected = events;
         newWarnings.push(...res.warnings);
+        if (skipped > 0)
+          newWarnings.push(
+            t("portfolio.import.dailyDuplicate", { name: file.name, count: skipped }),
+          );
       } catch (e) {
         newWarnings.push(
           `${file.name}: ${e instanceof Error ? e.message : String(e)}`,
@@ -111,18 +139,19 @@ export default function PortfolioImport({
       }
     }
 
-    // No content-level dedup here: two genuinely identical fills (same date,
-    // size and price) are distinct sales and must both be kept. Accidental
-    // re-imports are guarded by the file-signature check above.
-    const merged = [...raw, ...collected];
-    setRaw(merged);
+    // Content-level dedup applies only to daily confirmations (see
+    // mergeImportedEvents): elsewhere two identical fills (same date, size and
+    // price) are distinct sales and must both be kept. Accidental re-imports
+    // are guarded by the file-signature check above.
+    rawRef.current = collected;
+    setRaw(collected);
     setWarnings((w) => [...w, ...newWarnings]);
     setFileNames((f) => [...f, ...names]);
 
     // Fetch ECB rates for any dates we don't already have.
     const needed = [
       ...new Set(
-        merged
+        collected
           .map((e) => e.date)
           .filter((d) => !rates.has(d) && !existingRateByDate.has(d)),
       ),
@@ -144,7 +173,6 @@ export default function PortfolioImport({
         ]);
       }
     }
-    setLoading(false);
   }
 
   // Build the combined PortfolioEvent list (existing + newly parsed) and run

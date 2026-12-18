@@ -14,6 +14,11 @@ export interface RawPortfolioEvent {
   symbol?: string;
   source: string;
   notes?: string;
+  // True when the sell comes from an eTrade daily confirmation ("These
+  // transactions are confirmed…"), which lists every trade of that day. eTrade
+  // hands out the same daily document once per trade, so the importer
+  // collapses copies of these (see mergeImportedEvents).
+  fromDailyConfirmation?: boolean;
 }
 
 export interface FileParseResult {
@@ -293,19 +298,30 @@ async function extractPdfPages(file: File): Promise<string[]> {
 // "Principal"), which is the figure Austrian tax requires (transaction costs
 // are not deductible at the 27.5% special rate, §27a Abs 4 / §20 Abs 2 EStG).
 // This is the compliant sell source — unlike the G&L report, which only gives
-// net proceeds. Each confirmation is one transaction on its own page; the
-// "Conditions and Disclosures" pages have no "Transaction Type:" line.
+// net proceeds. A page usually holds one transaction, but same-day sells can
+// share a page; the "Conditions and Disclosures" pages have no
+// "Transaction Type:" line.
 //
 // Two layout variants exist:
 //
 //   New (2023+)  — vertical key-value layout:
 //     "Transaction Type: Sold"
-//     Data row:  "MM/DD/YYYY  MM/DD/YYYY  <qty>  <price>"  (no $ prefix)
+//     Data row:  "MM/DD/YYYY  MM/DD/YYYY  <qty>  [USD]  <price>"  (no $ prefix;
+//                the Currency column appears from September 2026)
 //     Symbol on separate line: "Symbol / CUSIP / ISIN: DT / ..."
 //
 //   Old (pre-2023) — tabular layout with BUY/SELL column:
 //     Data row:  "MM/DD/YY  MM/DD/YY  <mkt>  <SYM>  SELL  <qty>  $<price>"
 //     No "Transaction Type:" label; transaction type is in the data row.
+
+// New-format transaction label, one per transaction on the page.
+const NEW_CONFIRMATION_TYPE = /Transaction Type:\s*(Sold(?:\s+Short)?|Bought)/gi;
+
+// New-format data row: "<TradeDate> <SettlementDate> <Quantity> [<Currency>]
+// <Price>". The two consecutive dates identify it. Since September 2026
+// eTrade prints a Currency column (e.g. "USD") between quantity and price.
+const NEW_CONFIRMATION_ROW =
+  /(\d{2}\/\d{2}\/\d{4})\s+\d{2}\/\d{2}\/\d{4}\s+([\d,]+(?:\.\d+)?)\s+(?:[A-Z]{3}\s+)?([\d,]+(?:\.\d+)?)/g;
 
 // Old-format data row: TradeDate SettlDate MKT/CPT Symbol SELL Qty $Price ...
 // [\s\S]*? skips the MKT/CPT field (e.g. "6 1") which may contain spaces.
@@ -319,48 +335,63 @@ function parseTradeConfirmations(
   const warnings: string[] = [];
   const events: RawPortfolioEvent[] = [];
 
+  // Sells from the new layout; flagged as daily-confirmation sells below.
+  const newFormatSells: RawPortfolioEvent[] = [];
+  let newFormatTrades = 0;
+
   for (const page of pages) {
-    const typeMatch = page.match(
-      /Transaction Type:\s*(Sold(?:\s+Short)?|Bought)/i,
+    const types = [...page.matchAll(NEW_CONFIRMATION_TYPE)].map((m) =>
+      m[1].trim(),
     );
 
-    if (typeMatch) {
+    if (types.length > 0) {
       // ── New format (2023+) ──────────────────────────────────────────────
-      // Only sales feed the moving-average engine; acquisitions come from
-      // BenefitHistory.xlsx (ESPP buys + RSU vests).
-      if (!/^Sold/i.test(typeMatch[1].trim())) continue;
-
-      // Data row: "<TradeDate> <SettlementDate> <Quantity> <Price>". The two
-      // consecutive dates uniquely identify it on the page.
-      const row = page.match(
-        /(\d{2}\/\d{2}\/\d{4})\s+\d{2}\/\d{2}\/\d{4}\s+([\d,]+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)/,
-      );
-      if (!row) {
-        warnings.push(`${fileName}: Handelszeile nicht gefunden (übersprungen).`);
+      // A page may hold several transactions (e.g. two sells on the same
+      // day). The "Transaction Type:" labels and the data rows each appear
+      // in transaction order, so the i-th label belongs to the i-th row.
+      const rows = [...page.matchAll(NEW_CONFIRMATION_ROW)];
+      if (rows.length === 0) {
+        if (types.some((t) => /^Sold/i.test(t)))
+          warnings.push(`${fileName}: Handelszeile nicht gefunden (übersprungen).`);
+        continue;
+      }
+      if (rows.length !== types.length) {
+        warnings.push(
+          `${fileName}: ${types.length} Transaktionen, aber ${rows.length} Handelszeilen erkannt (Seite übersprungen).`,
+        );
         continue;
       }
 
-      const date = normalizeDate(row[1]);
-      const shares = parseQty(row[2]);
-      const priceUSD = parseMoney(row[3]);
+      newFormatTrades += rows.length;
+      rows.forEach((row, i) => {
+        // Only sales feed the moving-average engine; acquisitions come from
+        // BenefitHistory.xlsx (ESPP buys + RSU vests).
+        if (!/^Sold/i.test(types[i])) return;
 
-      if (!date || !(shares > 0) || !(priceUSD > 0)) {
-        warnings.push(`${fileName}: Werte ungültig (Datum/Menge/Preis).`);
-        continue;
-      }
+        const date = normalizeDate(row[1]);
+        const shares = parseQty(row[2]);
+        const priceUSD = parseMoney(row[3]);
 
-      const symbol = page
-        .match(/Symbol\s*\/\s*CUSIP[^:]*:\s*([A-Za-z.]+)/)?.[1]
-        ?.trim();
+        if (!date || !(shares > 0) || !(priceUSD > 0)) {
+          warnings.push(`${fileName}: Werte ungültig (Datum/Menge/Preis).`);
+          return;
+        }
 
-      events.push({
-        date,
-        type: "SELL",
-        shares,
-        pricePerShareUSD: priceUSD,
-        symbol: symbol || undefined,
-        source: "Confirmation",
-        notes: "Verkauf (Trade Confirmation)",
+        // The symbol line follows its own data row.
+        const symbol = page
+          .slice(row.index! + row[0].length)
+          .match(/Symbol\s*\/\s*CUSIP[^:]*:\s*([A-Za-z.]+)/)?.[1]
+          ?.trim();
+
+        newFormatSells.push({
+          date,
+          type: "SELL",
+          shares,
+          pricePerShareUSD: priceUSD,
+          symbol: symbol || undefined,
+          source: "Confirmation",
+          notes: "Verkauf (Trade Confirmation)",
+        });
       });
     } else {
       // ── Old format (pre-2023) ───────────────────────────────────────────
@@ -391,9 +422,53 @@ function parseTradeConfirmations(
     }
   }
 
+  // A daily confirmation lists every trade of its day, and eTrade hands out
+  // the same document once per trade. Recognise it by its wording, or by it
+  // holding more than one trade, so a rewording can't silently switch off
+  // the deduplication in mergeImportedEvents.
+  const isDaily =
+    newFormatTrades > 1 ||
+    pages.some((p) => /These transactions are confirmed/i.test(p));
+  for (const e of newFormatSells)
+    events.push(isDaily ? { ...e, fromDailyConfirmation: true } : e);
+
   if (events.length === 0)
     warnings.push(`${fileName}: Keine Verkaufs-Bestätigungen gefunden.`);
   return { events, warnings };
+}
+
+// Adds one file's events to those already collected in this import and
+// returns the combined list plus how many incoming events were dropped.
+// Ordinary events are always added: two identical fills on the same day are
+// distinct sales. A daily confirmation, however, lists the complete day, so
+// for its sells only as many copies of an identical (date, shares, price)
+// trade are added as are still missing; the rest are the same trades seen
+// in another copy of that day's document.
+export function mergeImportedEvents(
+  collected: readonly RawPortfolioEvent[],
+  incoming: readonly RawPortfolioEvent[],
+): { events: RawPortfolioEvent[]; skipped: number } {
+  const key = (e: RawPortfolioEvent) =>
+    `${e.date}|${e.type}|${e.shares}|${e.pricePerShareUSD}`;
+  const have = new Map<string, number>();
+  for (const e of collected) have.set(key(e), (have.get(key(e)) ?? 0) + 1);
+
+  const events = [...collected];
+  const seenInFile = new Map<string, number>();
+  let skipped = 0;
+  for (const e of incoming) {
+    if (e.fromDailyConfirmation) {
+      const k = key(e);
+      const nth = (seenInFile.get(k) ?? 0) + 1;
+      seenInFile.set(k, nth);
+      if (nth <= (have.get(k) ?? 0)) {
+        skipped++;
+        continue;
+      }
+    }
+    events.push(e);
+  }
+  return { events, skipped };
 }
 
 // Dispatch a dropped/selected file to the right parser by extension + content.
