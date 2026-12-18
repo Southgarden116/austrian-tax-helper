@@ -76,5 +76,5 @@ Fetches USD/EUR reference rates from the ECB SDMX API. Inverts ECB's "USD per EU
 
 - Tailwind CSS with a custom `at-red` color (Austrian red). Shared component classes (`card`, `btn-primary`, `input`, `label`, `th`/`td`, `kz-badge`, …) are defined in [src/index.css](src/index.css) via `@layer components`; small shared React components (PageHeader, SectionHeader, EmptyState, FormActions, Collapsible, InfoTooltip, LegalRef) live in [src/components/](src/components/).
 - `lucide-react` for icons.
-- The sidebar (`Layout`) exposes year selector (hardcoded years: 2022–2025) and DE/EN language toggle.
-- Available years list in [src/components/Layout.tsx](src/components/Layout.tsx) (`AVAILABLE_YEARS`) must be updated each year.
+- The sidebar (`Layout`) exposes year selector (current year plus the five previous years, derived from today's date) and DE/EN language toggle.
+- Available years list in [src/components/Layout.tsx](src/components/Layout.tsx) (`AVAILABLE_YEARS`) is computed from the current date — no yearly update needed.

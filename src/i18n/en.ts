@@ -115,6 +115,8 @@ const en: Record<string, string> = {
     "Download helper script (etrade-download.mjs)",
   "portfolio.import.loadedFiles": "Loaded files",
   "portfolio.import.duplicateFile": "{name}: already added — skipped.",
+  "portfolio.import.dailyDuplicate":
+    "{name}: skipped {count, plural, one {# sale} other {# sales}} already listed in another copy of the same daily confirmation.",
   "portfolio.import.ratesError": "Could not load ECB rates: {error}",
   "portfolio.import.missingRates":
     "Missing an ECB rate for: {dates}. Please retry or add the rate manually.",

@@ -118,6 +118,8 @@ const de: Record<string, string> = {
   "portfolio.import.loadedFiles": "Geladene Dateien",
   "portfolio.import.duplicateFile":
     "{name}: bereits hinzugefügt – übersprungen.",
+  "portfolio.import.dailyDuplicate":
+    "{name}: {count, plural, one {# Verkauf} other {# Verkäufe}} übersprungen – bereits in einer anderen Kopie derselben Tagesbestätigung enthalten.",
   "portfolio.import.ratesError":
     "EZB-Kurse konnten nicht geladen werden: {error}",
   "portfolio.import.missingRates":
